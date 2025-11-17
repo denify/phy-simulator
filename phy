@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>3D Spring-Mass Simulator (Three.js + cannon-es)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { margin:0; overflow:hidden; font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial; }
+    #ui {
+      position: absolute; right: 8px; top: 8px;
+      width: 320px; max-height: 95vh; overflow:auto;
+      background: rgba(255,255,255,0.95); padding:12px;
+      box-shadow: 0 6px 18px rgba(0,0,0,0.15); border-radius:8px;
+      font-size:14px;
+    }
+    #ui h3 { margin:4px 0 8px 0; font-size:15px; }
+    #ui label { display:block; margin-top:8px; font-size:13px; }
+    #ui input, #ui select { width:100%; padding:6px; box-sizing:border-box; margin-top:4px; }
+    #ui button { margin-top:8px; width:100%; padding:8px; background:#2563eb; color:white; border:0; border-radius:6px; cursor:pointer; }
+    #info { position: absolute; left:8px; top:8px; color:#111; background:rgba(255,255,255,0.85); padding:6px;border-radius:6px; font-size:13px;}
+    canvas { display:block; }
+    .row { display:flex; gap:8px; }
+    .small { width:48%; }
+    .muted { color:#444; font-size:12px; margin-top:6px; }
+  </style>
+</head>
+<body>
+  <div id="info">Left-drag rotate • Wheel zoom • Right-drag pan</div>
+  <div id="ui">
+    <h3>3D Spring–Mass Simulator</h3>
+
+    <label>Block mass (kg)
+      <input id="mass" type="number" value="2" min="0.1" step="0.1">
+    </label>
+
+    <label>Block radius (m)
+      <input id="radius" type="number" value="0.3" min="0.05" step="0.05">
+    </label>
+
+    <label>Initial speed (m/s)
+      <input id="speed" type="number" value="0" step="0.1">
+    </label>
+
+    <label>Direction (deg, horizontal rotation)
+      <input id="dir" type="number" value="0" step="1">
+    </label>
+
+    <div class="row">
+      <button id="btnAdd">Add Block</button>
+      <button id="btnAddImpulse">Add & Give Velocity</button>
+    </div>
+
+    <hr>
+    <h3>Springs</h3>
+    <label>Stiffness k (N/m)
+      <input id="k" type="number" value="50" step="1">
+    </label>
+    <label>Damping c (N·s/m)
+      <input id="c" type="number" value="2" step="0.1">
+    </label>
+
+    <label>Select block A
+      <select id="selA"></select>
+    </label>
+    <label>Select block B
+      <select id="selB"></select>
+    </label>
+    <div class="row">
+      <button id="btnConnect">Connect Spring</button>
+      <button id="btnRemoveSpring">Remove Spring</button>
+    </div>
+
+    <hr>
+    <h3>Environment</h3>
+    <label>Gravity (m/s², -Y)
+      <input id="gravity" type="number" value="-9.8" step="0.1">
+    </label>
+    <label>Ground friction (coefficient, 0–1)
+      <input id="friction" type="number" value="0.4" step="0.05" min="0" max="1">
+    </label>
+    <div class="row">
+      <button id="addIncline">Add Inclined Plane</button>
+      <button id="clearInclines">Clear Inclines</button>
+    </div>
+
+    <hr>
+    <div class="row">
+      <button id="btnReset">Reset Scene</button>
+      <button id="btnToggleHelpers">Toggle Helpers</button>
+    </div>
+
+    <div class="muted">Select blocks by name in the dropdowns. Springs are visualized as red lines. You can drag bodies with the mouse.</div>
+  </div>
+
+  <script type="module">
+  // ===========================
+  // Three + cannon-es simulator
+  // ===========================
+  import * as THREE from 'https://unpkg.com/three@0.152.2/build/three.module.js';
+  import { OrbitControls } from 'https://unpkg.com/three@0.152.2/examples/jsm/controls/OrbitControls.js';
+  import * as CANNON from 'https://unpkg.com/cannon-es@0.21.0/dist/cannon-es.js';
+
+  // --- Visual + physics containers
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0xf6f7fb);
+  const camera = new THREE.PerspectiveCamera(60, innerWidth/innerHeight, 0.1, 2000);
+  camera.position.set(4, 3, 6);
+
+  const renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(innerWidth, innerHeight);
+  document.body.appendChild(renderer.domElement);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.set(0,1,0);
+  controls.update();
+
+  // lights
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x8888aa, 0.9); scene.add(hemi);
+  const dir = new THREE.DirectionalLight(0xffffff, 0.6); dir.position.set(5,10,7); scene.add(dir);
+
+  // axes grid
+  const grid = new THREE.GridHelper(20, 40, 0xcccccc, 0xeeeeee); grid.position.y = 0; scene.add(grid);
+
+  // --- Physics world
+  const world = new CANNON.World({
+    gravity: new CANNON.Vec3(0, -9.8, 0),
+  });
+  // use a solver with reasonable iterations
+  world.broadphase = new CANNON.SAPBroadphase(world);
+  world.solver.iterations = 10;
+  world.allowSleep = true;
+
+  // ground plane (visual + body)
+  const groundMaterial = new CANNON.Material('groundMat');
+  const blockMaterial = new CANNON.Material('blockMat');
+
+  function makeGround(friction = 0.4) {
+    // remove existing ground if any
+    if (window._groundBody) world.removeBody(window._groundBody);
+    if (window._groundMesh) scene.remove(window._groundMesh);
+
+    const body = new CANNON.Body({
+      mass: 0,
+      shape: new CANNON.Plane(),
+      material: groundMaterial,
+      position: new CANNON.Vec3(0,0,0),
+    });
+    // plane is infinite, but we will orient it flat:
+    body.quaternion.setFromEuler(-Math.PI/2, 0, 0);
+    world.addBody(body);
+    window._groundBody = body;
+
+    // Three mesh for ground
+    const geo = new THREE.PlaneGeometry(40, 40);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.1, roughness: 0.9 });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.rotation.x = -Math.PI/2;
+    mesh.position.y = 0;
+    mesh.receiveShadow = true;
+    scene.add(mesh);
+    window._groundMesh = mesh;
+
+    // friction isn't directly set on a body in cannon-es; use ContactMaterial
+    const contact = new CANNON.ContactMaterial(groundMaterial, blockMaterial, {
+      friction: friction,
+      restitution: 0.0
+    });
+    // remove previous contact materials with same pair
+    world.defaultContactMaterial = contact;
+    world.addContactMaterial(contact);
+  }
+
+  makeGround(parseFloat(document.getElementById('friction').value));
+
+  // arrays to keep track
+  const blocks = []; // { id, body, mesh }
+  const springs = []; // { id, a, b, restLength, k, c, lineMesh }
+
+  // helper to sync three mesh to cannon body
+  function syncMesh(body, mesh) {
+    mesh.position.copy(body.position);
+    mesh.quaternion.copy(body.quaternion);
+  }
+
+  // add draggable / mouse picking
+  let mouse = new THREE.Vector2();
+  let raycaster = new THREE.Raycaster();
+  let selectedMesh = null;
+  let planeForMouse = new THREE.Plane();
+  let offset = new THREE.Vector3();
+
+  // pointer events for dragging bodies
+  renderer.domElement.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return; // left only for drag
+    mouse.x = (ev.clientX / innerWidth) * 2 - 1;
+    mouse.y = - (ev.clientY / innerHeight) * 2 + 1;
+    raycaster.setFromCamera(mouse, camera);
+    const intersects = raycaster.intersectObjects(blocks.map(b=>b.mesh));
+    if (intersects.length) {
+      selectedMesh = intersects[0].object;
+      // compute offset to maintain relative grab point
+      planeForMouse.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()), intersects[0].point);
+      offset.copy(intersects[0].point).sub(selectedMesh.position);
+      controls.enabled = false;
+    }
+  });
+
+  window.addEventListener('pointermove', (ev) => {
+    if (!selectedMesh) return;
+    mouse.x = (ev.clientX / innerWidth) * 2 - 1;
+    mouse.y = - (ev.clientY / innerHeight) * 2 + 1;
+    raycaster.setFromCamera(mouse, camera);
+    // intersect with plane parallel to camera through mesh
+    const planePoint = new THREE.Vector3();
+    raycaster.ray.intersectPlane(planeForMouse, planePoint);
+    const targetPos = planePoint.sub(offset);
+    // find body
+    const b = blocks.find(x => x.mesh === selectedMesh);
+    if (b) {
+      // teleport the body to pointer (works fine for small displacement)
+      b.body.position.set(targetPos.x, targetPos.y, targetPos.z);
+      b.body.velocity.set(0,0,0);
+      b.body.angularVelocity.set(0,0,0);
+      b.body.wakeUp();
+    }
+  });
+
+  window.addEventListener('pointerup', () => {
+    if (selectedMesh) {
+      selectedMesh = null;
+      controls.enabled = true;
+    }
+  });
+
+  // UI helpers
+  const selA = document.getElementById('selA');
+  const selB = document.getElementById('selB');
+
+  function refreshDropdowns() {
+    [selA, selB].forEach(sel => {
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">--</option>';
+      blocks.forEach(b => {
+        const opt = document.createElement('option'); opt.value = b.id; opt.text = `Block ${b.id} (m=${b.body.mass.toFixed(2)})`;
+        sel.appendChild(opt);
+      });
+      sel.value = prev || '';
+    });
+  }
+
+  // create a block (sphere) at a default position
+  let nextId = 1;
+  function addBlockAt(pos = new CANNON.Vec3(0,1,0), mass=2, radius=0.3, initialVelocity = new CANNON.Vec3(0,0,0)) {
+    const id = nextId++;
+    // body
+    const shape = new CANNON.Sphere(radius);
+    const body = new CANNON.Body({
+      mass: mass,
+      shape: shape,
+      material: blockMaterial,
+      position: pos.clone(),
+      linearDamping: 0.01,
+      angularDamping: 0.01
+    });
+    body.angularDamping = 0.9;
+    world.addBody(body);
+
+    // mesh
+    const geo = new THREE.SphereGeometry(radius, 24, 18);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x2563eb, metalness:0.1, roughness:0.6 });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.castShadow = true;
+    scene.add(mesh);
+
+    // store
+    body.velocity.copy(initialVelocity);
+    blocks.push({ id, body, mesh, radius });
+    refreshDropdowns();
+    return id;
+  }
+
+  // create spring (Hooke) using forces each step
+  function connectSpring(idA, idB, k=50, c=2) {
+    const A = blocks.find(b=>b.id==idA);
+    const B = blocks.find(b=>b.id==idB);
+    if (!A || !B) return null;
+    // rest length = current distance
+    const rest = A.body.position.distanceTo(B.body.position);
+    // visual line
+    const geom = new THREE.BufferGeometry().setFromPoints([A.body.position, B.body.position].map(v=>new THREE.Vector3(v.x,v.y,v.z)));
+    const mat = new THREE.LineBasicMaterial({ color: 0xef4444, linewidth: 2 });
+    const line = new THREE.Line(geom, mat);
+    scene.add(line);
+
+    const s = { id:`s${springs.length+1}`, a:A, b:B, restLength: rest, k, c, line };
+    springs.push(s);
+    return s;
+  }
+
+  // remove spring between selected A and B (if any)
+  function removeSpringBetween(idA, idB) {
+    const idx = springs.findIndex(s => (s.a.id==idA && s.b.id==idB) || (s.a.id==idB && s.b.id==idA));
+    if (idx>=0) {
+      scene.remove(springs[idx].line);
+      springs.splice(idx,1);
+    }
+  }
+
+  // add inclined plane (static box tilted)
+  const inclines = [];
+  function addInclinedPlane(x=2,y=0.5,z=0, width=4, depth=2, angleDeg=-20) {
+    const angle = angleDeg * Math.PI/180;
+    const shape = new CANNON.Box(new CANNON.Vec3(width/2, 0.1, depth/2));
+    const body = new CANNON.Body({ mass:0, shape });
+    body.position.set(x,y,z);
+    body.quaternion.setFromEuler(0,0,angle);
+    world.addBody(body);
+    // mesh
+    const geo = new THREE.BoxGeometry(width, 0.2, depth);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x0ea5a5 });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.position.copy(body.position);
+    mesh.quaternion.copy(body.quaternion);
+    scene.add(mesh);
+    inclines.push({ body, mesh });
+  }
+
+  // main physics loop - apply springs each step
+  function applySprings(dt) {
+    for (const s of springs) {
+      const A = s.a.body, B = s.b.body;
+      const pa = A.position, pb = B.position;
+      const r = pb.vsub(pa);
+      const dist = r.length();
+      if (dist === 0) continue;
+      const n = r.scale(1/dist); // unit vector from A -> B
+      // relative velocity along the line
+      const relVel = B.velocity.vsub(A.velocity);
+      const relSpeed = relVel.dot(n);
+      // Hooke's law + damping: F = -k*(x - rest) - c * v_rel
+      const x = dist - s.restLength;
+      const fScalar = -s.k * x - s.c * relSpeed;
+      const force = n.scale(fScalar);
+      // apply equal and opposite forces at centers
+      A.applyForce(force.negate(), A.position);
+      B.applyForce(force, B.position);
+      // update visual line
+      const points = [ new THREE.Vector3(pa.x,pa.y,pa.z), new THREE.Vector3(pb.x,pb.y,pb.z) ];
+      s.line.geometry.setFromPoints(points);
+      s.line.geometry.attributes.position.needsUpdate = true;
+    }
+  }
+
+  // step world and render
+  const clock = new THREE.Clock();
+  let last = 0;
+  function animate() {
+    requestAnimationFrame(animate);
+    const dt = Math.min(1/30, clock.getDelta());
+    // apply springs BEFORE stepping so the solver uses them
+    applySprings(dt);
+    world.step(1/60, dt, 3);
+
+    // sync meshes
+    for (const b of blocks) syncMesh(b.body, b.mesh);
+    for (const inc of inclines) syncMesh(inc.body, inc.mesh);
+    renderer.render(scene, camera);
+  }
+  animate();
+
+  // --- UI wiring
+  document.getElementById('btnAdd').addEventListener('click', () => {
+    const mass = parseFloat(document.getElementById('mass').value);
+    const radius = parseFloat(document.getElementById('radius').value);
+    // place new block staggered
+    const x = -1 + Math.random()*2;
+    const z = -1 + Math.random()*2;
+    addBlockAt(new CANNON.Vec3(x, 1.2 + Math.random()*0.4, z), mass, radius, new CANNON.Vec3(0,0,0));
+  });
+
+  document.getElementById('btnAddImpulse').addEventListener('click', () => {
+    const mass = parseFloat(document.getElementById('mass').value);
+    const radius = parseFloat(document.getElementById('radius').value);
+    const speed = parseFloat(document.getElementById('speed').value);
+    const dirDeg = parseFloat(document.getElementById('dir').value);
+    const rad = dirDeg * Math.PI/180;
+    const vx = Math.cos(rad)*speed, vz = Math.sin(rad)*speed;
+    const id = addBlockAt(new CANNON.Vec3(-1 + Math.random()*2, 1.2, -0.5 + Math.random()*1), mass, radius, new CANNON.Vec3(vx,0,vz));
+  });
+
+  document.getElementById('btnConnect').addEventListener('click', () => {
+    const a = selA.value, b = selB.value;
+    if (!a || !b || a === b) return alert('Choose two different blocks');
+    const k = parseFloat(document.getElementById('k').value);
+    const c = parseFloat(document.getElementById('c').value);
+    connectSpring(Number(a), Number(b), k, c);
+  });
+
+  document.getElementById('btnRemoveSpring').addEventListener('click', () => {
+    const a = selA.value, b = selB.value;
+    if (!a || !b || a === b) return alert('Choose two different blocks');
+    removeSpringBetween(Number(a), Number(b));
+  });
+
+  document.getElementById('addIncline').addEventListener('click', () => {
+    addInclinedPlane(1.5, 0.5, 0, 4, 2, -20);
+  });
+  document.getElementById('clearInclines').addEventListener('click', () => {
+    while (inclines.length) {
+      const inc = inclines.pop();
+      world.removeBody(inc.body);
+      scene.remove(inc.mesh);
+    }
+  });
+
+  document.getElementById('gravity').addEventListener('change', (e) => {
+    const g = parseFloat(e.target.value);
+    world.gravity.set(0, g, 0);
+  });
+
+  document.getElementById('friction').addEventListener('change', (e) => {
+    const fr = parseFloat(e.target.value);
+    // replace ground contact material
+    makeGround(fr);
+  });
+
+  document.getElementById('btnReset').addEventListener('click', () => {
+    // remove blocks
+    while (blocks.length) {
+      const b = blocks.pop();
+      world.removeBody(b.body);
+      scene.remove(b.mesh);
+    }
+    // remove springs
+    while (springs.length) {
+      const s = springs.pop();
+      scene.remove(s.line);
+    }
+    // remove inclines
+    while (inclines.length) {
+      const inc = inclines.pop();
+      world.removeBody(inc.body);
+      scene.remove(inc.mesh);
+    }
+    nextId = 1;
+    refreshDropdowns();
+  });
+
+  let helpersVisible = true;
+  document.getElementById('btnToggleHelpers').addEventListener('click', () => {
+    helpersVisible = !helpersVisible;
+    grid.visible = helpersVisible;
+  });
+
+  // add a couple of default blocks for demo
+  addBlockAt(new CANNON.Vec3(-1.2,1.2,0), 2, 0.3, new CANNON.Vec3(0,0,0));
+  addBlockAt(new CANNON.Vec3(0.6,1.25,0), 1.2, 0.26, new CANNON.Vec3(0,0,0));
+  addBlockAt(new CANNON.Vec3(1.4,1.2,0.6), 1.6, 0.28, new CANNON.Vec3(0,0,0));
+  refreshDropdowns();
+
+  // resize
+  window.addEventListener('resize', () => {
+    camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+
+  // small performance note: cannon-es uses meters/kg/seconds — try to keep sizes small (0.1–3m).
+  </script>
+</body>
+</html>
+
